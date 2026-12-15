@@ -1,4 +1,5 @@
 #include "spiox.h"
+#include "par_blas.h"
 
 using namespace std;
 
@@ -90,6 +91,10 @@ void SpIOX::compute_V(){
   if(latent_model>0){
     V = W;
   } else {
+    if(yxb_stale){
+      YXB = Y - X * B;
+      yxb_stale = false;
+    }
     V = YXB;
   }
   
@@ -104,37 +109,176 @@ void SpIOX::compute_V(){
   if(do_VTV){
     VTV = V.t() * V; 
   }
+  V_stale = false;
+}
+
+void SpIOX::sync_response_state(){
+  // response model: bring YXB = Y - XB and V = [H_j (y_j - X b_j)] up to date (both are refreshed lazily)
+  if(latent_model == 0 && (yxb_stale || V_stale)) compute_V();
+}
+
+void SpIOX::wcache_init(){
+  wc_ver_X.assign(q, 0); wc_ver_Y.assign(q, 0);
+  wc_ok_X.assign(q, 0);  wc_ok_Y.assign(q, 0);
+  wc_G.zeros(p * q, p * q);
+  if(latent_model == 0){
+    wc_B0.zeros(p, q);
+    wc_R0.zeros(n, q);
+    wc_XtR.zeros(p * q, q);
+    wc_RtR.zeros(q, q);
+  }
+  wc_y_dirty = true;
+}
+
+void SpIOX::wcache_X(){
+  // HX.slice(j) = H_j X and wc_G = HX^T HX, rebuilt only for outcomes whose factor changed
+  std::vector<unsigned int> todo;
+  bool all_ok = true;
+  for(unsigned int j = 0; j < q; j++){
+    if(!wc_ok_X[j]) all_ok = false;
+    if(!wc_ok_X[j] || wc_ver_X[j] != daggps[j].op_version) todo.push_back(j);
+  }
+  if(todo.empty()) return;
+  auto t0 = std::chrono::steady_clock::now();
+  const int nt = todo.size();
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int t = 0; t < nt; t++){
+    const unsigned int j = todo[t];
+    HX.slice(j) = daggps.at(j).H_times_A(X);
+  }
+  arma::mat HX_mat(HX.memptr(), n, p * q, false, true);   // no-copy view of the cube
+  // threaded cross products (par_blas.h); the changed outcomes are batched into one pass over HX
+  if(!all_ok || nt == (int) q){
+    wc_G = par_crossprod(HX_mat, HX_mat, num_threads);     // (pq x pq)
+    wc_G = 0.5 * (wc_G + wc_G.t());
+  } else {
+    // block row and column j of G
+    arma::mat HXc(n, p * nt);
+    for(int t = 0; t < nt; t++) HXc.cols(t * p, (t + 1) * p - 1) = HX.slice(todo[t]);
+    const arma::mat Gc = par_crossprod(HX_mat, HXc, num_threads);   // (pq x p nt): blocks (a, j), j changed
+    for(int t = 0; t < nt; t++){
+      const unsigned int j = todo[t];
+      const arma::mat Gj = Gc.cols(t * p, (t + 1) * p - 1);         // pq x p
+      wc_G.cols(j * p, (j + 1) * p - 1) = Gj;
+      wc_G.rows(j * p, (j + 1) * p - 1) = Gj.t();
+    }
+  }
+  for(int t = 0; t < nt; t++){
+    const unsigned int j = todo[t];
+    wc_ok_X[j] = 1;
+    wc_ver_X[j] = daggps[j].op_version;
+  }
+  if(timings.n_elem > 7) timings(7) += time_count(t0);
+}
+
+void SpIOX::wcache_Y(){
+  // response model: Ytilde, the reference fit B0, R0 = Ytilde - HX B0 (column-wise), XtR = HX^T R0, RtR = R0^T R0.
+  // Centring on B0 (each outcome's own GLS fit) keeps the expansion in response_VtV from losing digits.
+  wcache_X();
+  std::vector<unsigned int> todo;
+  bool all_ok = !wc_y_dirty;
+  for(unsigned int j = 0; j < q; j++){
+    if(!wc_ok_Y[j]) all_ok = false;
+    if(wc_y_dirty || !wc_ok_Y[j] || wc_ver_Y[j] != daggps[j].op_version) todo.push_back(j);
+  }
+  if(todo.empty()) return;
+  auto t0 = std::chrono::steady_clock::now();
+  const bool full = !all_ok || todo.size() == q;
+  if(full){
+    todo.resize(q);
+    for(unsigned int j = 0; j < q; j++) todo[j] = j;
+  }
+  const int nt = todo.size();
+  
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+  for(int t = 0; t < nt; t++){
+    const unsigned int j = todo[t];
+    Ytilde.col(j) = daggps.at(j).H_times_A(Y.col(j));
+    const arma::mat Gjj = wc_G.submat(j * p, j * p, (j + 1) * p - 1, (j + 1) * p - 1);
+    const arma::vec rhs = HX.slice(j).t() * Ytilde.col(j);
+    arma::vec b0;
+    bool ok = false;
+    try { ok = arma::solve(b0, Gjj, rhs, arma::solve_opts::no_approx); } catch (...) { ok = false; }
+    if(!ok || !b0.is_finite()) b0 = B.col(j);
+    wc_B0.col(j) = b0;
+    wc_R0.col(j) = Ytilde.col(j) - HX.slice(j) * b0;
+  }
+  
+  arma::mat HX_mat(HX.memptr(), n, p * q, false, true);
+  // threaded cross products (par_blas.h); the changed outcomes are batched (three passes in all)
+  if(full){
+    wc_XtR = par_crossprod(HX_mat, wc_R0, num_threads);    // pq x q
+    wc_RtR = par_crossprod(wc_R0, wc_R0, num_threads);     // q x q
+    wc_RtR = 0.5 * (wc_RtR + wc_RtR.t());
+  } else {
+    arma::uvec tv(nt);
+    arma::mat HXc(n, p * nt);
+    for(int t = 0; t < nt; t++){ tv(t) = todo[t]; HXc.cols(t * p, (t + 1) * p - 1) = HX.slice(todo[t]); }
+    const arma::mat R0c = wc_R0.cols(tv);
+    const arma::mat XtRc = par_crossprod(HX_mat, R0c, num_threads);    // (pq x nt): columns j of XtR
+    const arma::mat HXtR = par_crossprod(HXc, wc_R0, num_threads);     // (p nt x q): block rows j of XtR
+    const arma::mat RtRc = par_crossprod(wc_R0, R0c, num_threads);     // (q x nt): columns j of RtR
+    for(int t = 0; t < nt; t++){
+      const unsigned int j = todo[t];
+      wc_XtR.col(j) = XtRc.col(t);                                      // column j
+      wc_XtR.rows(j * p, (j + 1) * p - 1) = HXtR.rows(t * p, (t + 1) * p - 1);   // block row j
+      wc_RtR.col(j) = RtRc.col(t);
+      wc_RtR.row(j) = RtRc.col(t).t();
+    }
+  }
+  for(int t = 0; t < nt; t++){
+    const unsigned int j = todo[t];
+    wc_ok_Y[j] = 1;
+    wc_ver_Y[j] = daggps[j].op_version;
+  }
+  wc_y_dirty = false;
+  if(timings.n_elem > 6) timings(6) += time_count(t0);
+}
+
+arma::mat SpIOX::response_VtV(){
+  // V = R0 - [HX_j d_j], d_j = b_j - b0_j:
+  //   V^T V = RtR - C - C^T + E,  C(a, b) = d_a^T XtR_ab,  E(a, b) = d_a^T G_ab d_b.   O(p^2 q^2)
+  wcache_Y();
+  const arma::mat D = B - wc_B0;
+  arma::mat C(q, q), E(q, q);
+  for(unsigned int a = 0; a < q; a++){
+    C.row(a) = D.col(a).t() * wc_XtR.rows(a * p, (a + 1) * p - 1);
+    for(unsigned int b = a; b < q; b++){
+      const double e = arma::dot(D.col(a),
+                                 wc_G.submat(a * p, b * p, (a + 1) * p - 1, (b + 1) * p - 1) * D.col(b));
+      E(a, b) = e;
+      E(b, a) = e;
+    }
+  }
+  arma::mat VtV = wc_RtR - C - C.t() + E;
+  return arma::symmatu(0.5 * (VtV + VtV.t()));
 }
 
 void SpIOX::update_B(){
   if(latent_model==0){
-    arma::vec daggp_logdets = arma::zeros(q);
-    
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
-#endif
-    for (unsigned int j = 0; j < q; ++j) {
-      daggp_logdets(j)  = daggps.at(j).precision_logdeterminant;
-      Ytilde.col(j)     = daggps.at(j).H_times_A(Y.col(j));
-      HX.slice(j)       = daggps.at(j).H_times_A(X);
-    }
-  
-    arma::mat HX_mat(HX.memptr(), n, p * q, false, true);   // no-copy view of the cube
-    arma::mat G = HX_mat.t() * HX_mat;                      // (qp x qp)
+    // Uses the Y cache only: no n-length work unless a factor or Y changed.
+    //   precision  P = [Q(a, b) G_ab] + diag(1/B_Var)
+    //   mean       vec(B0) + P^{-1} h,  h_a = XtR_rows(a) Q.col(a) - b0_a / B_Var_a
+    // (the old mean P^{-1} [HX_a^T (Ytilde Q).col(a)] expanded around B0, with Ytilde_s = R0_s + HX_s b0_s).
+    wcache_Y();
     
     arma::mat XtX(q * p, q * p);
     for (unsigned int a = 0; a < q; ++a) {
       for (unsigned int b = 0; b < q; ++b) {
         XtX.submat(a * p, b * p, (a + 1) * p - 1, (b + 1) * p - 1) =
           Q(a, b) *
-          G.submat(a * p, b * p, (a + 1) * p - 1, (b + 1) * p - 1);
+          wc_G.submat(a * p, b * p, (a + 1) * p - 1, (b + 1) * p - 1);
       }
     }
     
-    arma::mat YS = Ytilde * Q;                          // n x q
-    arma::vec XtY(q * p);
+    arma::vec h(q * p);
     for (unsigned int a = 0; a < q; ++a) {
-      XtY.subvec(a * p, (a + 1) * p - 1) = HX.slice(a).t() * YS.col(a);
+      h.subvec(a * p, (a + 1) * p - 1) = wc_XtR.rows(a * p, (a + 1) * p - 1) * Q.col(a)
+        - wc_B0.col(a) / B_Var.col(a);
     }
     
     // Posterior precision and sample (if not vi)
@@ -146,93 +290,49 @@ void SpIOX::update_B(){
     Beta_UQ            = pp_ichol.t() * pp_ichol;
     
     arma::mat randnormat = (vi ? 0.0 : 1.0) * arma::randn(p * q);
-    arma::vec beta       = Beta_UQ * XtY + pp_ichol.t() * randnormat;
+    arma::vec beta       = arma::vectorise(wc_B0) + Beta_UQ * h + pp_ichol.t() * randnormat;
     B = arma::mat(beta.memptr(), p, q);
+    
+    // YXB and V are refreshed lazily (sync_response_state / compute_V / sample_Y_misaligned)
+    yxb_stale = true;
+    V_stale = true;
     
   } else {
     // update B via gibbs for the latent model
     // btw we could make this into a conjugate MN update rather than conj N
-    Ytilde = Y - W;
+    const arma::mat YW = Y - W;
     arma::mat mvnorm = arma::randn(p, q);
     for(int j=0; j<q; j++){
-      arma::mat X_available = X.rows(avail_by_outcome(j));
-      arma::mat XtX = X_available.t() * X_available;
+      const arma::mat& XtX = XtX_avail[j];
       arma::mat post_precision = arma::diagmat(1.0/B_Var.col(j)) + XtX/Ddiag(j);
       arma::mat pp_ichol = arma::inv(arma::trimatl(arma::chol(arma::symmatu(post_precision), "lower")));
-      arma::vec yj = Ytilde.col(j);
+      arma::vec yj = YW.col(j);
       arma::vec y_available = yj.rows(avail_by_outcome(j));
+      arma::mat X_available = X.rows(avail_by_outcome(j));
       arma::vec XtYtildej = arma::trans(X_available) * y_available;
       
       arma::vec B_mean = pp_ichol.t() * pp_ichol * XtYtildej/Ddiag(j);
       B.col(j) = B_mean + pp_ichol.t() * mvnorm.col(j);
       
     }
+    YXB = Y - X*B;
   }
-  
-  YXB = Y - X*B;
-  
 }
 
 void SpIOX::update_BW_asis(int& cg_iter, arma::mat& B, arma::mat& W, bool sampling){
   // Hold eta = XB + W constant; resample B then recover W = eta - XB.
   arma::mat eta = X * B + W;
   
-  // whiten Yasis and X; HX[j] = H_j X 
+  // whiten Yasis; HX[j] = H_j X and G = HX^T HX come from the cache
+  wcache_X();
   arma::mat Yasis(n, q);
-  arma::vec daggp_logdets(q, arma::fill::zeros);
   
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(num_threads)
 #endif
   for(unsigned int j = 0; j < q; ++j){
     Yasis.col(j)     = daggps.at(j).H_times_A(eta.col(j));
-    HX.slice(j)      = daggps.at(j).H_times_A(X);
-    daggp_logdets(j) = daggps.at(j).precision_logdeterminant;
   }
-  
-  //  Jacobi preconditioner 
-  // P[j,j] diagonal at column c: Q(j,j) * ||HX[j].col(c)||^2 + 1/B_Var(c,j)
-  arma::mat Mdiag_mat(p, q);
-  for(unsigned int j = 0; j < q; ++j){
-    arma::vec colsq(p);
-    for(unsigned int c = 0; c < p; ++c){
-      const arma::vec h = HX.slice(j).col(c);
-      colsq(c) = arma::dot(h, h);
-    }
-    Mdiag_mat.col(j) = Q(j,j) * colsq + 1.0 / B_Var.col(j);
-  }
-  arma::vec Mdiag_vec = arma::vectorise(Mdiag_mat);
-  
-  const double diag_floor = 1e-12;
-  for(arma::uword i = 0; i < Mdiag_vec.n_elem; ++i)
-    if(!(Mdiag_vec(i) > diag_floor)) Mdiag_vec(i) = diag_floor;
-  
-  auto apply_Minv = [&](const arma::vec& r_in, arma::vec& z_out){
-    z_out = r_in / Mdiag_vec;
-  };
-  
-  
-  // ----- Posterior precision multiply -----
-  // (P b)[:,j] = HX[j]^T * (HX b * Q)[:,j] + (1/B_Var[:,j]) % b[:,j]
-  arma::mat invBVar = 1.0 / B_Var;
-
-  auto post_prec_mv = [&](const arma::vec& x_in, arma::vec& y_out){
-    arma::mat Bin (const_cast<double*>(x_in.memptr()), p, q, false, true);
-    arma::mat Bout(y_out.memptr(),                     p, q, false, true);
-    
-    arma::mat HXb(n, q);
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
-#endif
-    for(unsigned int j = 0; j < q; ++j) HXb.col(j) = HX.slice(j) * Bin.col(j);
-    
-    arma::mat HXbQ = HXb * Q;
-#ifdef _OPENMP
-#pragma omp parallel for num_threads(num_threads)
-#endif
-    for(unsigned int j = 0; j < q; ++j)
-      Bout.col(j) = HX.slice(j).t() * HXbQ.col(j) + invBVar.col(j) % Bin.col(j);
-  };
   
   arma::mat YasisQ = Yasis * Q;
   
@@ -256,8 +356,7 @@ void SpIOX::update_BW_asis(int& cg_iter, arma::mat& B, arma::mat& W, bool sampli
   }
   arma::vec post_meansample = arma::vectorise(RHS_mat);
 
-  arma::mat HX_mat(HX.memptr(), n, p * q, false, true);
-  arma::mat G0 = HX_mat.t() * HX_mat;
+  const arma::mat& G0 = wc_G;
   arma::mat Gm(p * q, p * q);
   for(unsigned int a = 0; a < q; ++a) for(unsigned int c = 0; c < q; ++c)
     Gm.submat(a * p, c * p, (a + 1) * p - 1, (c + 1) * p - 1) =
@@ -644,6 +743,7 @@ void SpIOX::vi_Beta_UQ(){
 }
 
 bool SpIOX::upd_theta_metrop(){
+  sync_response_state();
   std::chrono::steady_clock::time_point tstart;
   std::chrono::steady_clock::time_point tend;
   int timed = 0;
@@ -759,6 +859,7 @@ bool SpIOX::upd_theta_metrop(){
 }
 
 arma::uvec SpIOX::upd_theta_metrop_conditional(){
+  sync_response_state();
   
   using namespace std::chrono;
   auto t_start = steady_clock::now();
@@ -885,6 +986,7 @@ arma::uvec SpIOX::upd_theta_metrop_conditional(){
 }
 
 arma::uvec SpIOX::upd_theta_collapsed(bool sample_beta){
+  sync_response_state();
   // Per-outcome RAM Metropolis for theta_j with Sigma ~ IW(psi I, nu) integrated out (psi = sig_psi, nu = sig_nu:
   // Jeffreys, psi = nu = 0, in the response model; IW(I, q) in the latent models; see spiox.h).
   // Partitioning Sigma at outcome j: sigma2 = Sigma_{j|-j} ~ IG(nu/2, psi/2), c | sigma2 ~ N(0, sigma2/psi I) (flat
@@ -1609,7 +1711,8 @@ void SpIOX::W_centering(){
 
 void SpIOX::update_Sigma_iwishart(){
   // Sigma | V ~ IW(psi I + V^T V, n + nu) under the prior IW(psi I, nu) (Jeffreys in the response model; see spiox.h)
-  arma::mat Smean = V.t() * V + sig_psi * arma::eye(V.n_cols, V.n_cols);
+  // response model: V^T V from the Y cache (no O(n) work); latent model: V = [H_j w_j]
+  arma::mat Smean = (latent_model == 0 ? response_VtV() : arma::mat(V.t() * V)) + sig_psi * arma::eye(q, q);
   arma::mat Q_mean_post;
   
   try { 
@@ -1638,8 +1741,8 @@ void SpIOX::update_Sigma_vi(){
     update_running_means(VTV_ma, VTV);
     Sigma_UQ = arma::eye(q,q) + VTV_ma;
   } else {
-    arma::mat HX_mat(HX.memptr(), n, p * q, false, true);   // no-copy view of the cube
-    arma::mat G = HX_mat.t() * HX_mat;                       // (pq x pq)
+    const arma::mat VtV = response_VtV();                    // also brings wc_G up to date
+    const arma::mat& G = wc_G;                               // (pq x pq)
     
     arma::mat E2(q, q, arma::fill::zeros);
     
@@ -1655,7 +1758,7 @@ void SpIOX::update_Sigma_vi(){
       }
     }
     
-    Sigma_UQ = sig_psi * arma::eye(q, q) + V.t() * V + arma::symmatu(E2);   // prior IW(psi I, nu); see spiox.h
+    Sigma_UQ = sig_psi * arma::eye(q, q) + VtV + arma::symmatu(E2);   // prior IW(psi I, nu); see spiox.h
   }
 
   double df_post = sig_nu + n;
@@ -1679,14 +1782,20 @@ void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
   //   h_r = - sum_s Q(r, s) sum_k <col_i(H_r), col_{b_k}(H_s)> (Y - XB)(b_k, s).
   // The missing entries m given the available ones a are drawn in canonical form,
   //   x_m | x_a ~ N(R_mm^{-1} (h_m - R_ma x_a), R_mm^{-1}),
-  // which needs only the rows of R and h that belong to missing entries: O(q K) inner products per missing entry,
-  // computed fresh every sweep (they depend on Q), instead of q x q and q x qK blocks per row.
-  // The inner products do not depend on Y, so they are computed in parallel up front; the sweep over rows stays
-  // sequential because blankets overlap. Same conditional as the covariance-form version this replaces.
+  // which needs only the rows of R and h that belong to missing entries: O(q K) inner products per missing entry.
+  // The inner products depend neither on Y nor on Q, so they are kept across sweeps (imp_R0, imp_C0) and recomputed
+  // only for outcome pairs (r, s) where one of the two factors changed (DagGP::op_version); Q is applied in the sweep.
+  // The sweep over rows stays sequential because blankets overlap.
   // Each row conditions on the newest values of its blanket (YXB is refreshed row by row). Refreshing YXB only after
   // the sweep made every row condition on stale neighbours: a synchronous (Jacobi-type) update whose stationary
   // distribution is wrong where missing entries neighbour each other (too rough, too little variance; in smooth
   // fields this inflated alpha several-fold), and which amplified bad starting values.
+  // Y changes, so the Y cache (wcache_Y) is rebuilt at its next read, and V and YXB are flagged stale.
+  if(yxb_stale){
+    YXB = Y - X * B;
+    yxb_stale = false;
+  }
+  
   int nfill = rows_with_missing.n_elem;
   arma::mat mvnorm = arma::randn(q, nfill);
   
@@ -1703,27 +1812,47 @@ void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
     return acc;
   };
   
-  arma::field<arma::mat> Rm(nfill);       // |m| x q: rows of R for the missing entries
-  arma::field<arma::cube> Cm(nfill);      // K x q x |m|: Q(r, s) <col_i(H_r), col_{b_k}(H_s)>
+  // ---- unscaled inner products, refreshed for changed factors only
+  std::vector<char> fchg(q, 0);
+  bool any_chg = false;
+  if(!imp_ok || imp_ver.size() != q){
+    imp_R0.set_size(nfill);
+    imp_C0.set_size(nfill);
+    std::fill(fchg.begin(), fchg.end(), 1);
+    any_chg = true;
+  } else {
+    for(unsigned int j = 0; j < q; j++){
+      fchg[j] = imp_ver[j] != daggps[j].op_version;
+      any_chg = any_chg || fchg[j];
+    }
+  }
+  if(any_chg){
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic) num_threads(num_threads)
 #endif
-  for(int ix=0; ix<nfill; ix++){
-    const int i = rows_with_missing(ix);
-    const arma::uvec& mblanket = daggps[0].mblanket(i);
-    const int K = mblanket.n_elem;
-    const arma::uvec mis = arma::find(missing_mat.row(i) == 1);
-    Rm(ix).set_size(mis.n_elem, q);
-    Cm(ix).set_size(K, q, mis.n_elem);
-    for(unsigned int t = 0; t < mis.n_elem; t++){
-      const unsigned int r = mis(t);
-      const Eigen::SparseMatrix<double>& Hr = daggps[r].H_eigen;
-      for(unsigned int s = 0; s < q; s++){
-        const Eigen::SparseMatrix<double>& Hs = daggps[s].H_eigen;
-        Rm(ix)(t, s) = Q(r, s) * dot_cols(Hr, i, Hs, i);
-        for(int k = 0; k < K; k++) Cm(ix)(k, s, t) = Q(r, s) * dot_cols(Hr, i, Hs, mblanket(k));
+    for(int ix=0; ix<nfill; ix++){
+      const int i = rows_with_missing(ix);
+      const arma::uvec& mblanket = daggps[0].mblanket(i);
+      const int K = mblanket.n_elem;
+      const arma::uvec mis = arma::find(missing_mat.row(i) == 1);
+      if(imp_R0(ix).n_rows != mis.n_elem){
+        imp_R0(ix).set_size(mis.n_elem, q);
+        imp_C0(ix).set_size(K, q, mis.n_elem);
+      }
+      for(unsigned int t = 0; t < mis.n_elem; t++){
+        const unsigned int r = mis(t);
+        const Eigen::SparseMatrix<double>& Hr = daggps[r].H_eigen;
+        for(unsigned int s = 0; s < q; s++){
+          if(!(fchg[r] || fchg[s])) continue;
+          const Eigen::SparseMatrix<double>& Hs = daggps[s].H_eigen;
+          imp_R0(ix)(t, s) = dot_cols(Hr, i, Hs, i);
+          for(int k = 0; k < K; k++) imp_C0(ix)(k, s, t) = dot_cols(Hr, i, Hs, mblanket(k));
+        }
       }
     }
+    imp_ver.resize(q);
+    for(unsigned int j = 0; j < q; j++) imp_ver[j] = daggps[j].op_version;
+    imp_ok = true;
   }
   
   // visit every location with missing data and fill 
@@ -1737,11 +1866,16 @@ void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
     const arma::uvec which_availab = arma::find(missing_mat.row(i) == 0);
     const unsigned int nm = which_missing.n_elem;
     
+    arma::mat Rm(nm, q);
     arma::vec rhs(nm);
-    for(unsigned int t = 0; t < nm; t++) rhs(t) = - arma::accu(Cm(ix).slice(t) % YXB_others);
+    for(unsigned int t = 0; t < nm; t++){
+      const unsigned int r = which_missing(t);
+      Rm.row(t) = Q.row(r) % imp_R0(ix).row(t);
+      rhs(t) = - arma::dot(arma::sum(imp_C0(ix).slice(t) % YXB_others, 0), Q.row(r));
+    }
     arma::vec Yall = arma::trans(YXB.row(i));
-    if(which_availab.n_elem > 0) rhs -= Rm(ix).cols(which_availab) * Yall(which_availab);
-    const arma::mat Rmm = arma::symmatu(arma::mat(Rm(ix).cols(which_missing)));
+    if(which_availab.n_elem > 0) rhs -= Rm.cols(which_availab) * Yall(which_availab);
+    const arma::mat Rmm = arma::symmatu(arma::mat(Rm.cols(which_missing)));
     const arma::mat L = arma::chol(Rmm, "lower");
     const arma::vec mean = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), rhs));
     if(which_availab.n_elem == 0){
@@ -1752,12 +1886,16 @@ void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
       const arma::mat cholRmat = arma::chol(arma::inv_sympd(Rmm), "lower");
       Yall(which_missing) = mean + cholRmat * rnormq(which_missing);
     }
-    Y.row(i) = Yall.t() + X.row(i) * B;
+    // only the missing entries of Y change (the observed ones are not rewritten, so they cannot drift by rounding)
+    for(unsigned int t = 0; t < nm; t++){
+      const unsigned int r = which_missing(t);
+      Y(i, r) = Yall(r) + arma::dot(X.row(i), B.col(r));
+    }
     YXB.row(i) = Yall.t();                       // later rows in this sweep condition on these values
   }
   
-  YXB = Y - X*B;
-  
+  wc_y_dirty = true;                             // Y cache rebuilt at its next read
+  V_stale = true;
 }
 
 void SpIOX::update_BWSigma_px(){
@@ -1824,6 +1962,7 @@ void SpIOX::response_gibbs(int it, int sample_sigma, bool sample_beta, bool upda
   tstart = std::chrono::steady_clock::now();
   arma::uvec theta_has_changed = arma::zeros<arma::uvec>(q);
   if(clu_on){                       // outcome clusters sharing theta (cluster.cpp), Sigma (and B_M) integrated out
+    sync_response_state();
     theta_has_changed = clu_step(it, update_theta, sample_beta);
     update_Sigma_iwishart();
   } else if(update_theta){
@@ -1843,15 +1982,8 @@ void SpIOX::response_gibbs(int it, int sample_sigma, bool sample_beta, bool upda
   if(sample_beta){
     // sample B 
     tstart = std::chrono::steady_clock::now();
-    update_B();
+    update_B();                     // flags YXB and V stale; they are refreshed when next read
     timings(0) += time_count(tstart);  
-    
-    // need to recompute V only when V = Y-XB (response model)
-
-    tstart = std::chrono::steady_clock::now();
-    compute_V();
-    timings(1) += time_count(tstart);
-  
   }
 
   
@@ -1860,7 +1992,6 @@ void SpIOX::response_gibbs(int it, int sample_sigma, bool sample_beta, bool upda
   if(Y_needs_filling){
     // redo_cache_blanket runs if update_theta=true
     sample_Y_misaligned(theta_has_changed);
-    compute_V();
   }
   timings(5) += time_count(tstart);
 
@@ -1998,12 +2129,8 @@ void SpIOX::latent_gibbs(int it, int sample_sigma, bool sample_beta, bool update
 }
 
 void SpIOX::response_vi(){
-  //Rcpp::Rcout << "B\n";
   update_B();
-  //Rcpp::Rcout << "V\n";
-  // V = whitened Y-XB or W
-  compute_V();
-  //Rcpp::Rcout << "S\n";
+  // V^T V comes from the Y cache, so V itself is not needed here
   update_Sigma_vi();
 }
 

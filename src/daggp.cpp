@@ -1,5 +1,6 @@
 #include "daggp.h"
 #include <thread>
+#include <atomic>
 #include <Eigen/Core>
 
 DagGP::DagGP(
@@ -334,6 +335,9 @@ void DagGP::compute_comps(){
   build_operators();
 }
 
+// global source of DagGP::op_version stamps (0 = never built)
+static std::atomic<unsigned long long> daggp_op_version_counter{0};
+
 void DagGP::build_operators() {
   // Structure, fixed by the DAG, so built on the first call only.  CSR rows
   // hold the parents in ascending column order with the diagonal kept apart:
@@ -394,6 +398,7 @@ void DagGP::build_operators() {
       hv[csc_pos[t]] = v;
     }
   }
+  op_version = ++daggp_op_version_counter;
 }
 
 

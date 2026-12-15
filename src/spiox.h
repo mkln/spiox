@@ -330,6 +330,38 @@ public:
   // whitened Y and X (that is, applying the same operation that makes W white noise)
   arma::mat Ytilde;
   arma::cube HX;
+
+  // -------------- per-iteration caches of the n-dimensional terms (see wcache_X / wcache_Y in spiox.cpp)
+  // Each block is valid for outcome j while wc_ok_*[j] is set and wc_ver_*[j] == daggps[j].op_version.
+  // Invariant: anything that changes a factor's values goes through DagGP::build_operators() (new stamp).
+  //   wcache_X: HX.slice(j) = H_j X,  wc_G = HX^T HX (pq x pq), HX viewed as n x pq.
+  //   wcache_Y (response model): Ytilde.col(j) = H_j y_j, wc_B0.col(j) = GLS fit of outcome j alone (reference
+  //     point), wc_R0.col(j) = Ytilde.col(j) - H_j X b0_j, wc_XtR = HX^T R0 (pq x q), wc_RtR = R0^T R0 (q x q).
+  //     With D = B - B0 the whitened residual is V = R0 - [H_j X d_j], so V^T V and the B step need no O(n) work.
+  std::vector<unsigned long long> wc_ver_X, wc_ver_Y;
+  std::vector<char> wc_ok_X, wc_ok_Y;
+  arma::mat wc_G;
+  arma::mat wc_B0, wc_R0, wc_XtR, wc_RtR;
+  bool wc_y_dirty = true;                    // Y changed (imputation): rebuild every outcome at the next read
+  void wcache_init();
+  void wcache_X();
+  void wcache_Y();
+  arma::mat response_VtV();                  // V^T V (q x q) from the Y cache at the current B
+  // response model: YXB and V are refreshed lazily. update_B and the imputation only flag them stale.
+  // Invariant: every reader of V or YXB in the response model calls sync_response_state() (or compute_V()) first.
+  bool yxb_stale = false, V_stale = false;
+  void sync_response_state();
+  // latent model: X_j^T X_j over the available rows of outcome j (fixed)
+  std::vector<arma::mat> XtX_avail;
+
+  // missing-data imputation (response model): unscaled inner products, kept across sweeps and recomputed only for
+  // outcome pairs whose factor changed.  For row ix = rows_with_missing(ix) = i, missing outcomes r = mis(t):
+  //   imp_R0(ix)(t, s)    = <col_i(H_r), col_i(H_s)>
+  //   imp_C0(ix)(k, s, t) = <col_i(H_r), col_{b_k}(H_s)>,  b = mblanket(i)
+  arma::field<arma::mat> imp_R0;
+  arma::field<arma::cube> imp_C0;
+  std::vector<unsigned long long> imp_ver;
+  bool imp_ok = false;
   
   // utilities for vi
   int vi_min_iter; // burn-in for vi in latent models
@@ -393,6 +425,7 @@ public:
   // its parent correlation blocks (alpha_cache.h) instead of a factor, and outcome j's factor is daggps[j] at
   // (theta_c, alpha_j)
   bool clu_alpha_sep = false;
+  bool clu_share_alpha = false;              // user option: alpha shared within clusters too (shared mode)
   arma::mat clu_alpha_bounds;                // 1 x 2
   std::vector<AlphaCache> clu_ac;            // caches at theta_c (clu_acid maps clusters to them)
   AlphaCache clu_ac_alt;                     // proposal cache
@@ -576,6 +609,15 @@ public:
     //A = S.t();
     //Aplus = arma::pinv(A);
     //AplusT = Aplus.t();
+    
+    wcache_init();
+    if(latent_model > 0){
+      XtX_avail.resize(q);
+      for(unsigned int j = 0; j < q; j++){
+        arma::mat X_available = X.rows(avail_by_outcome(j));
+        XtX_avail[j] = X_available.t() * X_available;
+      }
+    }
     
     compute_V();
     

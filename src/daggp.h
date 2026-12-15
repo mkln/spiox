@@ -63,6 +63,10 @@ public:
   std::vector<double> csr_v, csr_hd;
   // Refresh CSR + H_eigen values from hrows (structure built on first call).
   void build_operators();
+  // Stamp of the factor's current values: set by build_operators() (the common exit of compute_comps() and
+  // alpha_cache_set()) from a global counter, so it is unique across all DagGPs. Copies and swaps keep it, which is
+  // correct because their values are equal. SpIOX's per-outcome caches compare stamps to decide what to rebuild.
+  unsigned long long op_version = 0;
 
   void compute_comps();
 

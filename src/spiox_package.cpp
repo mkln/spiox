@@ -107,7 +107,8 @@ Rcpp::List spiox_response(const arma::mat& Y,
                     int num_threads = 1,
                     int n_clusters = 0,
                     Rcpp::Nullable<Rcpp::IntegerVector> cluster_start = R_NilValue,
-                    double cluster_e0 = 1.0){
+                    double cluster_e0 = 1.0,
+                    bool cluster_alpha = false){
   
 #ifdef _OPENMP
   omp_set_num_threads(num_threads);
@@ -156,6 +157,8 @@ Rcpp::List spiox_response(const arma::mat& Y,
   }
   
   // Outcome clusters sharing theta (cluster.cpp). Off when n_clusters is 0 or q: the original sampler runs untouched.
+  // cluster_alpha: alpha is shared within clusters too (shared mode, one factor per cluster) instead of per outcome.
+  iox_model.clu_share_alpha = cluster_alpha;
   iox_model.clu_setup(n_clusters, cluster_start, cluster_e0, sample_Sigma);
   arma::umat clusters;
   if(iox_model.clu_on) clusters.zeros(q, mcmc);

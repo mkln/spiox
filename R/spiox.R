@@ -233,7 +233,8 @@ spiox <- function(Y, X, coords, m = 15,
     # element there is nothing to share and n_clusters is ignored (see update_Theta = c(0,0,1)).
     n_clusters = NULL,
     cluster_start = NULL,   # optional initial labels in 1..n_clusters (default: k-means on the starting theta)
-    cluster_e0 = 1          # cluster weights ~ Dirichlet(cluster_e0 / n_clusters)
+    cluster_e0 = 1,         # cluster weights ~ Dirichlet(cluster_e0 / n_clusters)
+    cluster_alpha = FALSE   # response MCMC with alpha sampled: TRUE shares alpha within clusters too (one factor per cluster)
   )
   opts <- modifyList(opts_defaults, if (is.null(opts)) list() else opts)
   if (!is.null(opts$n_clusters) && opts$n_clusters < q && fit != "mcmc")
@@ -446,7 +447,8 @@ spiox <- function(Y, X, coords, m = 15,
       num_threads  = as.integer(opts$num_threads),
       n_clusters   = as.integer(if (is.null(opts$n_clusters)) 0L else opts$n_clusters),
       cluster_start = if (is.null(opts$cluster_start)) NULL else as.integer(opts$cluster_start),
-      cluster_e0   = as.numeric(opts$cluster_e0)
+      cluster_e0   = as.numeric(opts$cluster_e0),
+      cluster_alpha = isTRUE(opts$cluster_alpha)
     ),
     
     "latent:mcmc" = spiox_latent(

@@ -92,8 +92,8 @@ spiox_simulate <- function(coords, custom_dag, Sigma, Theta, covariance_matern =
     .Call(`_spiox_spiox_simulate`, coords, custom_dag, Sigma, Theta, covariance_matern, num_threads)
 }
 
-spiox_response <- function(Y, X, coords, custom_dag, Beta_start, Sigma_start, Theta_start, mcmc = 1000L, print_every = 100L, matern = 1L, dag_opts = 0L, sample_Beta = TRUE, sample_Sigma = TRUE, update_Theta, num_threads = 1L, n_clusters = 0L, cluster_start = NULL, cluster_e0 = 1.0) {
-    .Call(`_spiox_spiox_response`, Y, X, coords, custom_dag, Beta_start, Sigma_start, Theta_start, mcmc, print_every, matern, dag_opts, sample_Beta, sample_Sigma, update_Theta, num_threads, n_clusters, cluster_start, cluster_e0)
+spiox_response <- function(Y, X, coords, custom_dag, Beta_start, Sigma_start, Theta_start, mcmc = 1000L, print_every = 100L, matern = 1L, dag_opts = 0L, sample_Beta = TRUE, sample_Sigma = TRUE, update_Theta, num_threads = 1L, n_clusters = 0L, cluster_start = NULL, cluster_e0 = 1.0, cluster_alpha = FALSE) {
+    .Call(`_spiox_spiox_response`, Y, X, coords, custom_dag, Beta_start, Sigma_start, Theta_start, mcmc, print_every, matern, dag_opts, sample_Beta, sample_Sigma, update_Theta, num_threads, n_clusters, cluster_start, cluster_e0, cluster_alpha)
 }
 
 spiox_latent <- function(Y, X, coords, custom_dag, Beta_start, W_start, Sigma_start, Theta_start, Ddiag_start, mcmc = 1000L, print_every = 100L, matern = 1L, dag_opts = 0L, sample_Beta = TRUE, sample_Sigma = TRUE, sample_Ddiag = TRUE, update_Theta, num_threads = 1L, sampling = 2L, cg_preconditioner = 0L, joint_BW = TRUE, cg_rebuild = 0L, cg_energy_tol = 0.15, n_clusters = 0L, cluster_start = NULL, cluster_e0 = 1.0) {
