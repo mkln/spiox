@@ -204,6 +204,9 @@ spiox <- function(Y, X, coords, m = 15,
     iwvi_iter         = 600,
     iwvi_lr           = 0.01,
     iwvi_lr_df        = 0.03,
+    # Latent VI (fit = "vi", and the mean-field phase of fit = "iwvi"): PX-VB scale + shear moves that move W and
+    # q(Sigma) together along V -> V E, Sigma -> E' Sigma E. Speeds up convergence of Sigma for low-SNR outcomes.
+    vi_px             = TRUE,
     # CG preconditioner choice for the latent MCMC samplers (sampling = 1 and 3).
     # One of: "auto", "jacobi", "vadu", "postcov".  "auto" (default) resolves to
     # "vadu".  Ignored for method = "response" and the single-site sampler (sampling = 2).
@@ -505,7 +508,8 @@ spiox <- function(Y, X, coords, m = 15,
       cg_preconditioner = opts$cg_preconditioner_int,
       iw_iter      = if (fit == "iwvi") opts$iwvi_iter else 0L,
       iw_lr        = opts$iwvi_lr,
-      iw_lr_df     = opts$iwvi_lr_df
+      iw_lr_df     = opts$iwvi_lr_df,
+      vi_px        = isTRUE(opts$vi_px)
     ),
     
     stop("Unknown method/fit combination.")

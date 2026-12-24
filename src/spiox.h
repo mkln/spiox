@@ -368,6 +368,10 @@ public:
   int vi_it; // internal iteration counter
   //void update_B_vi();
   void update_Sigma_vi();
+  void vi_Sigma_from_UQ();      // Sigma, Q, S, Si from Sigma_UQ (q(Sigma) = IW(Sigma_UQ, n + sig_nu))
+  // Latent mean-field VI: PX-VB scale + shear moves on (B, W, q(Sigma)) after the q(Sigma) update.
+  bool vi_px = true;
+  void update_BWSigma_px_vi();
   void update_Ddiag_vi();
   bool vi;
   //arma::mat B_post_cov;

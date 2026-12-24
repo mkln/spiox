@@ -1761,16 +1761,16 @@ void SpIOX::update_Sigma_vi(){
     Sigma_UQ = sig_psi * arma::eye(q, q) + VtV + arma::symmatu(E2);   // prior IW(psi I, nu); see spiox.h
   }
 
+  vi_Sigma_from_UQ();
+}
+
+void SpIOX::vi_Sigma_from_UQ(){
+  // q(Sigma) = IW(Sigma_UQ, df_post): Sigma is its mean, Q = E[Sigma^{-1}]
   double df_post = sig_nu + n;
   Sigma = Sigma_UQ / (df_post - q - 1);  
   Q = arma::symmatu(df_post * arma::inv_sympd(Sigma_UQ));
   Si = arma::chol(Q, "lower");
   S = arma::inv(arma::trimatl(Si));
-  
-  // future
-  //A = S.t();
-  //Aplus = arma::pinv(A);
-  //AplusT = Aplus.t();
 }
 
 
@@ -1899,61 +1899,240 @@ void SpIOX::sample_Y_misaligned(const arma::uvec& theta_changed){
 }
 
 void SpIOX::update_BWSigma_px(){
-  const arma::mat B_old = B, W_old = W, YXB_old = YXB;   // restored if the move is rejected
-  arma::mat SA = arma::zeros(q,q);
-  arma::mat randnormmat = arma::randn(p+q, q);
-  
+  // Parameter-expanded moves on (B, W, Sigma) along the group V -> V E, Sigma -> Eᵀ Sigma E (V = [H_j W_j]).
+  // p(W | Sigma) dW is invariant along each orbit, so a move along E targets
+  //   lik(y_j | X B_j + W_j') p(B_j) IW(Eᵀ Sigma E; psi I, nu) |E|^{q+1} Haar(dE).
+  // For each outcome j, two one-parameter-family moves that touch only column j of V (and B_j):
+  //   scale  E = diag(1,..,a,..,1):   prior factor a^{-(nu+1)} exp(-psi/2 Q_jj (a^-2 - 1)); (B_j, a) drawn from their
+  //                                   Gaussian regression conditional, accepted by MH on that prior factor
+  //   shear  E = I + c̃ e_jᵀ (c̃_j = 0): |E| = 1, prior factor exp(psi (cᵀ Q_{-j,j} - Q_jj |c|^2 / 2)) is Gaussian in c,
+  //                                   so (B_j, c) is an exact Gibbs draw; V_j += V_{-j} c, W_j += H_j^{-1} V_{-j} c
+  // V must be current on entry (compute_V); it is kept current here.
+  for(unsigned int j = 0; j < q; ++j){
+    const arma::uvec& ix = avail_by_outcome(j);
+    const arma::vec yj = arma::vec(Y.col(j)).rows(ix);
+    const arma::mat Xj = X.rows(ix);
+    const arma::mat XtX = Xj.t() * Xj;
+    
+    // --- scale move: (B_j, a) | y_j, W_j  then MH on the prior factor ---
+    {
+      const arma::vec wj = W.col(j);
+      const arma::vec wji = wj.rows(ix);
+      arma::mat prec(p + 1, p + 1);
+      prec.submat(0, 0, p - 1, p - 1) = XtX;
+      prec.submat(0, p, p - 1, p) = Xj.t() * wji;
+      prec.submat(p, 0, p, p - 1) = prec.submat(0, p, p - 1, p).t();
+      prec(p, p) = arma::dot(wji, wji);
+      prec /= Ddiag(j);
+      prec.submat(0, 0, p - 1, p - 1) += arma::diagmat(1.0 / B_Var.col(j));
+      arma::vec h(p + 1);
+      h.head(p) = Xj.t() * yj / Ddiag(j);
+      h(p) = arma::dot(wji, yj) / Ddiag(j);
+      const arma::mat L = arma::chol(arma::symmatu(prec), "lower");
+      const arma::vec mean = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), h));
+      const arma::vec ba = mean + arma::solve(arma::trimatu(L.t()), arma::vec(arma::randn(p + 1)));
+      const double a = ba(p);
+      if(a > 0){
+        const double logr = -(sig_nu + 1.0) * std::log(a) - 0.5 * sig_psi * Q(j, j) * (1.0 / (a * a) - 1.0);
+        if(std::log(R::runif(0.0, 1.0)) < logr){
+          B.col(j) = ba.head(p);
+          W.col(j) = a * wj;
+          V.col(j) *= a;
+          Sigma.row(j) *= a; Sigma.col(j) *= a;
+          Q.row(j) /= a; Q.col(j) /= a;
+        }
+      }
+    }
+    
+    // --- column shear: (B_j, c) | y_j, W, Sigma  exact Gibbs ---
+    if(q > 1){
+      arma::uvec oth(q - 1);
+      { unsigned int t = 0; for(unsigned int k = 0; k < q; ++k) if(k != j) oth(t++) = k; }
+      const arma::mat Vo = V.cols(oth);
+      arma::mat Z(n, q - 1);                               // H_j^{-1} V_k, k != j
 #ifdef _OPENMP
 #pragma omp parallel for num_threads(num_threads)
 #endif
-  for(unsigned int j=0; j<q; j++){
-    arma::uvec ix = avail_by_outcome(j);
-    
-    arma::vec yj = Y.col(j);
-    arma::mat Zj = daggps[j].H_solve_A(V);
-    
-    yj = yj.rows(ix);
-    arma::mat ZZ = arma::join_horiz(X.rows(ix), Zj.rows(ix));
-    
-    arma::mat prior_precision = arma::zeros(p+q, p+q);
-    prior_precision.submat(0, 0, p-1, p-1) = arma::diagmat(1.0/B_Var.col(j));
-    
-    arma::mat post_precision = prior_precision + ZZ.t() * ZZ / Ddiag(j);
-    arma::mat cholP = arma::chol(arma::symmatu(post_precision), "lower");
-    
-    arma::mat cholV = arma::inv(arma::trimatl(cholP));
-    arma::vec BAj = cholV.t() * ( cholV * ZZ.t() * yj / Ddiag(j) + randnormmat.col(j));
-    
-    B.col(j) = BAj.head_rows(p);
-    SA.col(j) = BAj.tail_rows(q);
-    
-    W.col(j) = Zj * SA.col(j);
+      for(unsigned int k = 0; k < q - 1; ++k){
+        Z.col(k) = daggps[j].H_solve_A(Vo.col(k));
+      }
+      const arma::mat Zi = Z.rows(ix);
+      const arma::vec rj = yj - arma::vec(W.col(j)).rows(ix);
+      
+      arma::mat ZtZ(q - 1, q - 1);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+      for(unsigned int k = 0; k < q - 1; ++k){
+        ZtZ.col(k) = Zi.t() * Zi.col(k);
+      }
+      arma::mat prec(p + q - 1, p + q - 1);
+      prec.submat(0, 0, p - 1, p - 1) = XtX;
+      prec.submat(0, p, p - 1, p + q - 2) = Xj.t() * Zi;
+      prec.submat(p, 0, p + q - 2, p - 1) = prec.submat(0, p, p - 1, p + q - 2).t();
+      prec.submat(p, p, p + q - 2, p + q - 2) = ZtZ;
+      prec /= Ddiag(j);
+      prec.submat(0, 0, p - 1, p - 1) += arma::diagmat(1.0 / B_Var.col(j));
+      prec.submat(p, p, p + q - 2, p + q - 2) += sig_psi * Q(j, j) * arma::eye(q - 1, q - 1);
+      
+      arma::vec h(p + q - 1);
+      h.head(p) = Xj.t() * rj / Ddiag(j);
+      h.tail(q - 1) = Zi.t() * rj / Ddiag(j);
+      const arma::vec Qj = Q.col(j);
+      h.tail(q - 1) += sig_psi * Qj.rows(oth);
+      
+      const arma::mat L = arma::chol(arma::symmatu(prec), "lower");
+      const arma::vec mean = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), h));
+      const arma::vec bc = mean + arma::solve(arma::trimatu(L.t()), arma::vec(arma::randn(p + q - 1)));
+      const arma::vec c = bc.tail(q - 1);
+      
+      B.col(j) = bc.head(p);
+      W.col(j) += Z * c;
+      V.col(j) += Vo * c;
+      arma::mat E = arma::eye(q, q);  E.submat(oth, arma::uvec{j}) = c;    // Sigma' = Eᵀ Sigma E
+      arma::mat Ei = arma::eye(q, q); Ei.submat(oth, arma::uvec{j}) = -c;  // Q' = E^{-1} Q E^{-T}
+      Sigma = E.t() * Sigma * E;
+      Q = Ei * Q * Ei.t();
+    }
     YXB.col(j) = Y.col(j) - X * B.col(j);
   }
   
-  const arma::mat Sigma_new = arma::symmatu(SA.t() * Sigma * SA);
-  
-  const double nu0 = q;
-  double logdetA, sgnA;
-  arma::log_det(logdetA, sgnA, SA);
-  const double logr = -(nu0 + q) * logdetA
-  - 0.5 * arma::trace(arma::inv_sympd(Sigma_new))
-    + 0.5 * arma::trace(Q);
-    if(!(std::log(R::runif(0.0, 1.0)) < logr)){
-      B = B_old; W = W_old; YXB = YXB_old;
-      return;
-    }
-    
-  Sigma = Sigma_new;
-    
+  Sigma = arma::symmatu(Sigma);
   S = arma::chol(Sigma, "upper");
   Si = arma::inv(arma::trimatu(S));
   Q = Si * Si.t();
-  
-  // future
-  //A = S.t();
-  //Aplus = arma::pinv(A);
-  //AplusT = Aplus.t();
+}
+
+void SpIOX::update_BWSigma_px_vi(){
+  // PX-VB analogue of update_BWSigma_px for the latent mean-field VI.
+  // The group V -> V E, Sigma -> Eᵀ Sigma E maps the family q(W) q(Sigma) = q(W) IW(Sigma_UQ, df) to itself, and
+  // the ELBO changes along it only through
+  //   E_q log lik(y | X B + W E)  - nu log|E| - psi/2 tr(E^{-1} E_q[Q] E^{-T})
+  // (p(W | Sigma) dW is invariant; the entropy of q(Sigma) adds (q+1) log|E|, cancelling part of the IW prior's
+  // log-determinant). For each outcome j, coordinate ascent over two one-parameter-family moves:
+  //   scale  E = diag(1,..,a,..,1):    maximise -(a - â)^2 / (2 v) - nu log a - psi/2 Q_jj a^{-2} over a > 0
+  //                                    (â, v: mean/variance of a in the Gaussian regression of y_j on [X, w_j])
+  //   shear  E = I + c̃ e_jᵀ (c̃_j = 0): quadratic in c -> closed form (Gaussian mode, B_j integrated out)
+  // E_q[VᵀV] is carried by the running mean VTV_ma, which is transformed with the draw (V -> V E), so q(Sigma)
+  // moves together with W. After vi_min_iter the steps are damped by the Robbins-Monro weight, as the running
+  // means are. B_j is then redrawn from p(B_j | y_j, W_j).
+  const double rm_w = vi_it < vi_min_iter ? 1.0 : 1.0 / std::pow(vi_it - vi_min_iter + 1.0, 0.65);
+
+  for(unsigned int j = 0; j < q; ++j){
+    const arma::uvec& ix = avail_by_outcome(j);
+    const arma::vec yj = arma::vec(Y.col(j)).rows(ix);
+    const arma::mat Xj = X.rows(ix);
+    const arma::mat XtX = Xj.t() * Xj;
+    const arma::mat Bprec = arma::diagmat(1.0 / B_Var.col(j));
+
+    // --- scale ---
+    {
+      const arma::vec wji = arma::vec(W.col(j)).rows(ix);
+      arma::mat prec(p + 1, p + 1);
+      prec.submat(0, 0, p - 1, p - 1) = XtX;
+      prec.submat(0, p, p - 1, p) = Xj.t() * wji;
+      prec.submat(p, 0, p, p - 1) = prec.submat(0, p, p - 1, p).t();
+      prec(p, p) = arma::dot(wji, wji);
+      prec /= Ddiag(j);
+      prec.submat(0, 0, p - 1, p - 1) += Bprec;
+      arma::vec h(p + 1);
+      h.head(p) = Xj.t() * yj / Ddiag(j);
+      h(p) = arma::dot(wji, yj) / Ddiag(j);
+      const arma::mat Pinv = arma::inv_sympd(arma::symmatu(prec));
+      const double ah = arma::dot(Pinv.row(p), h);
+      const double va = Pinv(p, p);
+      const double nu = sig_nu, pq_ = sig_psi * Q(j, j);
+      // phi(u) = objective at a = exp(u); safeguarded Newton from u = 0 (E = I), ascent guaranteed by backtracking
+      auto phi = [&](double u){ const double a = std::exp(u); return -0.5 * (a - ah) * (a - ah) / va - nu * u - 0.5 * pq_ * std::exp(-2.0 * u); };
+      double u = 0.0, fu = phi(0.0);
+      for(int it = 0; it < 50; ++it){
+        const double a = std::exp(u), e2 = std::exp(-2.0 * u);
+        const double g = -(a - ah) * a / va - nu + pq_ * e2;
+        const double hs = -(2.0 * a - ah) * a / va - 2.0 * pq_ * e2;
+        double step = (hs < 0.0) ? -g / hs : (g > 0.0 ? 0.1 : -0.1);
+        step = std::max(-1.0, std::min(1.0, step));
+        int bt = 0;
+        while(phi(u + step) < fu && bt < 40){ step *= 0.5; ++bt; }
+        if(phi(u + step) < fu) break;
+        u += step; fu = phi(u);
+        if(std::abs(step) < 1e-10) break;
+      }
+      const double a = std::exp(rm_w * u);
+      if(std::isfinite(a) && a > 0.0){
+        W.col(j) *= a;
+        V.col(j) *= a;
+        VTV_ma.row(j) *= a; VTV_ma.col(j) *= a;
+        Sigma.row(j) *= a; Sigma.col(j) *= a;
+        Q.row(j) /= a; Q.col(j) /= a;
+      }
+    }
+
+    // --- column shear ---
+    {
+      arma::uvec oth(q - 1);
+      { unsigned int t = 0; for(unsigned int k = 0; k < q; ++k) if(k != j) oth(t++) = k; }
+      const arma::mat Vo = V.cols(oth);
+      arma::mat Z(n, q - 1);                               // H_j^{-1} V_k, k != j
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+      for(unsigned int k = 0; k < q - 1; ++k){
+        Z.col(k) = daggps[j].H_solve_A(Vo.col(k));
+      }
+      const arma::mat Zi = Z.rows(ix);
+      const arma::vec rj = yj - arma::vec(W.col(j)).rows(ix);
+
+      arma::mat ZtZ(q - 1, q - 1);
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(num_threads)
+#endif
+      for(unsigned int k = 0; k < q - 1; ++k){
+        ZtZ.col(k) = Zi.t() * Zi.col(k);
+      }
+      arma::mat prec(p + q - 1, p + q - 1);
+      prec.submat(0, 0, p - 1, p - 1) = XtX;
+      prec.submat(0, p, p - 1, p + q - 2) = Xj.t() * Zi;
+      prec.submat(p, 0, p + q - 2, p - 1) = prec.submat(0, p, p - 1, p + q - 2).t();
+      prec.submat(p, p, p + q - 2, p + q - 2) = ZtZ;
+      prec /= Ddiag(j);
+      prec.submat(0, 0, p - 1, p - 1) += Bprec;
+      prec.submat(p, p, p + q - 2, p + q - 2) += sig_psi * Q(j, j) * arma::eye(q - 1, q - 1);
+
+      arma::vec h(p + q - 1);
+      h.head(p) = Xj.t() * rj / Ddiag(j);
+      h.tail(q - 1) = Zi.t() * rj / Ddiag(j);
+      const arma::vec Qj = Q.col(j);
+      h.tail(q - 1) += sig_psi * Qj.rows(oth);
+
+      const arma::mat L = arma::chol(arma::symmatu(prec), "lower");
+      const arma::vec mode = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), h));
+      const arma::vec c = rm_w * mode.tail(q - 1);
+
+      W.col(j) += Z * c;
+      V.col(j) += Vo * c;
+      arma::mat E = arma::eye(q, q);  E.submat(oth, arma::uvec{j}) = c;    // Sigma' = Eᵀ Sigma E
+      arma::mat Ei = arma::eye(q, q); Ei.submat(oth, arma::uvec{j}) = -c;  // Q' = E^{-1} Q E^{-T}
+      Sigma = E.t() * Sigma * E;
+      Q = Ei * Q * Ei.t();
+      VTV_ma = E.t() * VTV_ma * E;
+    }
+
+    // --- B_j | y_j, W_j ---
+    {
+      arma::mat prec = XtX / Ddiag(j) + Bprec;
+      const arma::mat L = arma::chol(arma::symmatu(prec), "lower");
+      const arma::vec hb = Xj.t() * (yj - arma::vec(W.col(j)).rows(ix)) / Ddiag(j);
+      const arma::vec mean = arma::solve(arma::trimatu(L.t()), arma::solve(arma::trimatl(L), hb));
+      B.col(j) = mean + arma::solve(arma::trimatu(L.t()), arma::vec(arma::randn(p)));
+    }
+    YXB.col(j) = Y.col(j) - X * B.col(j);
+  }
+
+  // q(Sigma) update from the transformed running mean
+  VTV_ma = arma::symmatu(VTV_ma);
+  VTV = V.t() * V;
+  Sigma_UQ = arma::eye(q, q) + VTV_ma;
+  vi_Sigma_from_UQ();
 }
 
 void SpIOX::response_gibbs(int it, int sample_sigma, bool sample_beta, bool update_theta, bool sample_tausq){
@@ -2159,6 +2338,11 @@ void SpIOX::latent_vi(){
   compute_V();
   update_Sigma_vi();
   checkpoint("update_Sigma_vi");
+  
+  if(vi_px && q > 1){
+    update_BWSigma_px_vi();
+    checkpoint("update_BWSigma_px_vi");
+  }
   
   W_centering();
   

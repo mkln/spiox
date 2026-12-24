@@ -104,8 +104,8 @@ spiox_response_vi <- function(Y, X, coords, custom_dag, dag_opts, Theta, Sigma_s
     .Call(`_spiox_spiox_response_vi`, Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, print_every, matern, num_threads)
 }
 
-spiox_latent_vi <- function(Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern = 1L, num_threads = 1L, print_every = 0L, tol = 1e-2, max_iter = 500L, vi_pred_smp = 0L, cg_preconditioner = 0L, iw_iter = 0L, iw_lr = 0.01, iw_lr_df = 0.03) {
-    .Call(`_spiox_spiox_latent_vi`, Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern, num_threads, print_every, tol, max_iter, vi_pred_smp, cg_preconditioner, iw_iter, iw_lr, iw_lr_df)
+spiox_latent_vi <- function(Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern = 1L, num_threads = 1L, print_every = 0L, tol = 1e-2, max_iter = 500L, vi_pred_smp = 0L, cg_preconditioner = 0L, iw_iter = 0L, iw_lr = 0.01, iw_lr_df = 0.03, vi_px = TRUE) {
+    .Call(`_spiox_spiox_latent_vi`, Y, X, coords, custom_dag, dag_opts, Theta, Sigma_start, Beta_start, W_start, Ddiag_start, matern, num_threads, print_every, tol, max_iter, vi_pred_smp, cg_preconditioner, iw_iter, iw_lr, iw_lr_df, vi_px)
 }
 
 spiox_predict <- function(X_new, coords_new, Y, X, coords, dag, B, Sigma, theta, matern = 1L, num_threads = 1L) {

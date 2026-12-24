@@ -278,7 +278,7 @@ Rcpp::List spiox_latent(const arma::mat& Y,
   }
   
   // default sampling=1
-  std::string fit_descr = "block Beta-W sampler (npq^2 block)";
+  std::string fit_descr = joint_BW ? "block Beta-W sampler (pq+nq block)" : "block W sampler (nq block)";
   if(sampling==2){
     fit_descr = "single-site sampler (n sequential, q block)";
   }
@@ -572,7 +572,8 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
                            int max_iter = 500,
                            int vi_pred_smp = 0,
                            int cg_preconditioner = 0,
-                           int iw_iter = 0, double iw_lr = 0.01, double iw_lr_df = 0.03){
+                           int iw_iter = 0, double iw_lr = 0.01, double iw_lr_df = 0.03,
+                           bool vi_px = true){
 
   // cg_preconditioner selector for the VI block (B,W) CG solve:
   //   0 = auto    (resolves to POSTCOV for the latent VI fit, see latent_vi())
@@ -630,6 +631,8 @@ Rcpp::List spiox_latent_vi(const arma::mat& Y,
   if(cg_preconditioner > 0){
     iox_model.precond_choice = static_cast<SpIOX::PrecondChoice>(cg_preconditioner);
   }
+  // PX-VB scale + shear moves on q(Sigma) and W in the mean-field phase (latent_vi)
+  iox_model.vi_px = vi_px;
 
   double ll_pre = iox_model.latent_fit_eval();
   
